@@ -6,6 +6,7 @@
 
 - **多入口支持**
   - GitHub Webhook
+  - Watchtower Webhook（兼容 Shoutrrr JSON / 纯文本 / 结构化报告）
   - 通用 HTTP Webhook
   - 可扩展的入口系统
 
@@ -131,6 +132,8 @@ RUST_LOG=debug cargo run --release
   - `"*"`: 匹配所有仓库
   - 也支持单一字符串格式，例如 `"repositories": "owner/repo"`，别名支持 `allowed_repositories`
 - `workflow_run_actions`: （可选，针对 GitHub inlet）允许接收的 `workflow_run` 事件 action 列表（例如 `["completed", "in_progress"]`）。未配置或为空时默认接收所有 action。支持数组或单一字符串，别名支持 `workflow_actions`、`allowed_workflow_run_actions`。常见 action 包含 `completed`、`in_progress`、`requested` 等。
+- `containers`: （可选，针对 Watchtower inlet）允许接收通知的容器名白名单（自动忽略前导 `/`），未配置或为空时接收所有容器。支持 `"*"`、`"prefix*"`、`"*suffix"` 或精确匹配（大小写不敏感），支持数组或单一字符串，别名支持 `allowed_containers`。
+- `ignore_no_updates`: （可选，针对 Watchtower inlet，默认 `false`）设为 `true` 时，自动忽略 `Updated=0` 且 `Failed=0` 的纯扫描报告通知。
 
 ### Outlets（出口）
 
@@ -168,6 +171,45 @@ RUST_LOG=debug cargo run --release
 2. Payload URL: `http://your-server:8080/webhook/github`
 3. Content type: `application/json`
 4. 选择需要的事件（如 Push, Pull Request）
+
+### 配置 Watchtower Webhook
+
+Watchtower inlet 同时兼容以下 3 种推送格式，按需选择即可（推荐开启 `WATCHTOWER_NOTIFICATION_REPORT=true` + `?template=json`）：
+
+1. **Shoutrrr Generic JSON（推荐）**：
+
+```yaml
+services:
+  watchtower:
+    image: containrrr/watchtower
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      - WATCHTOWER_NOTIFICATION_REPORT=true
+      - WATCHTOWER_NOTIFICATION_URL=generic+http://hook-pipe:8080/webhook/watchtower?template=json
+```
+
+2. **Shoutrrr Generic 纯文本**（不加 `template=json` 也可直接解析）：
+
+```bash
+WATCHTOWER_NOTIFICATION_URL="generic+http://hook-pipe:8080/webhook/watchtower"
+```
+
+3. **结构化 JSON 报告**：也支持直接推送包含 `scanned`/`updated`/`failed`/`stale`/`skipped` 数组的 JSON 报告（或将其作为 `message` 字段传入）。
+
+> 提示：可以通过将 inlet 的 `path` 配置为随机路径（如 `"/v9xi213ojosd"`）来保护 webhook 入口。
+
+本地测试示例：
+
+```bash
+curl -X POST http://localhost:8080/webhook/watchtower \
+  -H "Content-Type: application/json" \
+  -d '{
+    "title": "Watchtower updates on prod-01",
+    "hostname": "prod-01",
+    "message": "3 Scanned, 1 Updated, 0 Failed\n  - my-app (ghcr.io/org/my-app:latest): Updated from 111122223333 to aaaabbbbcccc"
+  }'
+```
 
 ### 测试通用 HTTP Webhook
 

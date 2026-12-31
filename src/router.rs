@@ -183,6 +183,8 @@ mod tests {
                 path: "/webhook".to_string(),
                 repositories: None,
                 workflow_run_actions: None,
+                containers: None,
+                ignore_no_updates: None,
             }],
             outlets: vec![OutletConfig {
                 name: "wecom".to_string(),

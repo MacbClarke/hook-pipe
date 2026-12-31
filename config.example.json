@@ -20,7 +20,11 @@
         {
             "name": "watchtower-main",
             "type": "watchtower",
-            "path": "/webhook/github"
+            "path": "/webhook/watchtower",
+            "ignore_no_updates": true,
+            "containers": [
+                "*"
+            ]
         },
         {
             "name": "generic-webhook",

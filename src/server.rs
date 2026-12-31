@@ -5,6 +5,7 @@ use crate::inlet::watchtower::WatchtowerInlet;
 use crate::router::Router;
 use axum::{
     Json, Router as AxumRouter,
+    body::Bytes,
     extract::State,
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
@@ -23,16 +24,24 @@ struct AppState {
 }
 
 /// 错误响应
-struct ApiError(anyhow::Error);
+struct ApiError {
+    status: StatusCode,
+    error: anyhow::Error,
+}
+
+impl ApiError {
+    fn bad_request(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            error: anyhow::anyhow!(msg.into()),
+        }
+    }
+}
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        tracing::error!(error = %self.0, "Request failed");
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Error: {}", self.0),
-        )
-            .into_response()
+        tracing::error!(status = %self.status, error = %self.error, "Request failed");
+        (self.status, format!("Error: {}", self.error)).into_response()
     }
 }
 
@@ -41,7 +50,10 @@ where
     E: Into<anyhow::Error>,
 {
     fn from(err: E) -> Self {
-        Self(err.into())
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            error: err.into(),
+        }
     }
 }
 
@@ -109,7 +121,7 @@ async fn handle_webhook(
     State(state): State<AppState>,
     axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
     headers: HeaderMap,
-    Json(payload): Json<Value>,
+    body: Bytes,
 ) -> Result<impl IntoResponse, ApiError> {
     let path = uri.path().to_string();
 
@@ -135,11 +147,14 @@ async fn handle_webhook(
     // 根据入口类型处理
     let message = match inlet_config.inlet_type {
         InletType::Github => {
+            let payload: Value = serde_json::from_slice(&body)
+                .map_err(|e| ApiError::bad_request(format!("Invalid JSON payload: {}", e)))?;
+
             // 获取 GitHub 事件类型
             let event_type = headers
                 .get("X-GitHub-Event")
                 .and_then(|v| v.to_str().ok())
-                .ok_or_else(|| anyhow::anyhow!("Missing X-GitHub-Event header"))?;
+                .ok_or_else(|| ApiError::bad_request("Missing X-GitHub-Event header"))?;
 
             tracing::debug!(event_type = %event_type, "GitHub event received");
 
@@ -179,12 +194,46 @@ async fn handle_webhook(
             github_event.to_message()
         }
         InletType::Http => {
+            let payload: Value = serde_json::from_slice(&body)
+                .map_err(|e| ApiError::bad_request(format!("Invalid JSON payload: {}", e)))?;
+
             // 通用 HTTP webhook
             HttpInlet::to_message(payload)
         }
         InletType::Watchtower => {
-            // Watchtower webhook (via shoutrrr)
-            WatchtowerInlet::to_message(payload)
+            let header_title = headers
+                .get("X-Watchtower-Title")
+                .or_else(|| headers.get("X-Title"))
+                .and_then(|v| v.to_str().ok());
+
+            // Watchtower webhook（自动兼容 JSON 报告、Shoutrrr JSON、Shoutrrr 纯文本）
+            let event = WatchtowerInlet::parse_body(&body, header_title);
+
+            // 检查是否忽略无更新/无失败的常规扫描报告
+            if inlet_config.should_ignore_no_updates() && event.is_no_updates() {
+                tracing::info!(
+                    inlet_name = %inlet_config.name,
+                    "Ignored Watchtower report with no updates or failures"
+                );
+                return Ok(Json(serde_json::json!({
+                    "status": "ignored",
+                    "message": "Watchtower report has no updates or failures"
+                })));
+            }
+
+            // 检查容器白名单过滤
+            if !event.matches_containers(inlet_config) {
+                tracing::info!(
+                    inlet_name = %inlet_config.name,
+                    "Ignored Watchtower event with no matching containers"
+                );
+                return Ok(Json(serde_json::json!({
+                    "status": "ignored",
+                    "message": "No containers in Watchtower event matched the allowed containers list"
+                })));
+            }
+
+            event.to_message()
         }
     };
 
@@ -203,7 +252,7 @@ mod tests {
 
     #[test]
     fn test_api_error() {
-        let err = ApiError(anyhow::anyhow!("test error"));
+        let err = ApiError::from(anyhow::anyhow!("test error"));
         let response = err.into_response();
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
@@ -226,6 +275,8 @@ mod tests {
                 path: "/webhook/github".to_string(),
                 repositories: Some(vec!["org/allowed-repo".to_string()]),
                 workflow_run_actions: None,
+                containers: None,
+                ignore_no_updates: None,
             }],
             outlets: vec![OutletConfig {
                 name: "dummy".to_string(),
@@ -307,6 +358,8 @@ mod tests {
                 path: "/webhook/github".to_string(),
                 repositories: None,
                 workflow_run_actions: Some(vec!["completed".to_string(), "in_progress".to_string()]),
+                containers: None,
+                ignore_no_updates: None,
             }],
             outlets: vec![OutletConfig {
                 name: "dummy".to_string(),
@@ -386,5 +439,107 @@ mod tests {
         let json_body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(json_body["status"], "ignored");
         assert!(json_body["message"].as_str().unwrap().contains("not in the allowed actions list"));
+    }
+
+    #[tokio::test]
+    async fn test_handle_watchtower_filtering_and_plain_text() {
+        use crate::config::{default_retry_config, OutletConfig, OutletType, ServerConfig};
+        use axum::body::to_bytes;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let config = Config {
+            server: ServerConfig {
+                host: "0.0.0.0".to_string(),
+                port: 8080,
+            },
+            inlets: vec![InletConfig {
+                name: "wt-main".to_string(),
+                inlet_type: InletType::Watchtower,
+                path: "/webhook/watchtower".to_string(),
+                repositories: None,
+                workflow_run_actions: None,
+                containers: Some(vec!["app-*".to_string()]),
+                ignore_no_updates: Some(true),
+            }],
+            outlets: vec![OutletConfig {
+                name: "dummy".to_string(),
+                outlet_type: OutletType::Wecom,
+                webhook_url: Some("https://example.com".to_string()),
+                bot_token: None,
+                chat_id: None,
+            }],
+            routes: {
+                let mut map = HashMap::new();
+                map.insert("wt-main".to_string(), vec![]);
+                map
+            },
+            retry: default_retry_config(),
+        };
+
+        let mut inlet_config_map = HashMap::new();
+        let mut path_to_inlet_map = HashMap::new();
+        for inlet in &config.inlets {
+            inlet_config_map.insert(inlet.name.clone(), inlet.clone());
+            path_to_inlet_map.insert(inlet.path.clone(), inlet.name.clone());
+        }
+
+        let router = Arc::new(Router::from_config(&config).unwrap());
+        let state = AppState {
+            router,
+            inlet_config: Arc::new(inlet_config_map),
+            path_to_inlet: Arc::new(path_to_inlet_map),
+        };
+
+        let app = AxumRouter::new()
+            .route("/webhook/watchtower", post(handle_webhook))
+            .with_state(state);
+
+        // 1. 纯文本无更新报告 -> ignored
+        let no_update_req = Request::builder()
+            .method("POST")
+            .uri("/webhook/watchtower")
+            .header("Content-Type", "text/plain")
+            .body(axum::body::Body::from("Session done: Scanned=5, Updated=0, Failed=0"))
+            .unwrap();
+        let resp = app.clone().oneshot(no_update_req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let json_body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json_body["status"], "ignored");
+
+        // 2. 容器不在白名单内 -> ignored
+        let other_container_req = Request::builder()
+            .method("POST")
+            .uri("/webhook/watchtower")
+            .header("Content-Type", "application/json")
+            .body(axum::body::Body::from(
+                serde_json::to_vec(&serde_json::json!({
+                    "title": "Watchtower",
+                    "message": "1 Scanned, 1 Updated, 0 Failed\n- redis (redis:7): Updated from aaa to bbb"
+                }))
+                .unwrap(),
+            ))
+            .unwrap();
+        let resp = app.clone().oneshot(other_container_req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let json_body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json_body["status"], "ignored");
+
+        // 3. 命中容器白名单且通过纯文本推送 -> success
+        let ok_req = Request::builder()
+            .method("POST")
+            .uri("/webhook/watchtower")
+            .header("Content-Type", "text/plain")
+            .body(axum::body::Body::from(
+                "1 Scanned, 1 Updated, 0 Failed\n- app-web (org/web:latest): Updated from 11112222 to 33334444",
+            ))
+            .unwrap();
+        let resp = app.clone().oneshot(ok_req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let json_body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json_body["status"], "success");
     }
 }

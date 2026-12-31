@@ -40,6 +40,15 @@ pub struct InletConfig {
         alias = "allowed_workflow_run_actions"
     )]
     pub workflow_run_actions: Option<Vec<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_string_or_vec",
+        alias = "allowed_containers"
+    )]
+    pub containers: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ignore_no_updates: Option<bool>,
 }
 
 /// 自定义反序列化函数，支持单一字符串或字符串数组
@@ -132,6 +141,53 @@ impl InletConfig {
             _ => true,
         }
     }
+
+    /// 检查容器名是否被该 inlet 允许（针对 Watchtower inlet）
+    /// 未配置 containers 或列表为空时默认允许所有容器
+    pub fn is_container_allowed(&self, container_name: &str) -> bool {
+        match &self.containers {
+            Some(allowed_list) if !allowed_list.is_empty() => allowed_list
+                .iter()
+                .any(|pattern| Self::matches_container(pattern, container_name)),
+            _ => true,
+        }
+    }
+
+    /// 匹配容器名称规则（自动忽略前导 `/`）
+    /// 支持以下格式：
+    /// - `"*"`: 匹配所有容器
+    /// - `"prefix*"`: 前缀匹配（大小写不敏感）
+    /// - `"*suffix"`: 后缀匹配（大小写不敏感）
+    /// - `"name"`: 精确匹配（大小写不敏感）
+    pub fn matches_container(pattern: &str, container_name: &str) -> bool {
+        let pattern = pattern.trim().trim_start_matches('/');
+        let name = container_name.trim().trim_start_matches('/');
+        if pattern.is_empty() || name.is_empty() {
+            return false;
+        }
+
+        if pattern == "*" {
+            return true;
+        }
+
+        let pattern_lower = pattern.to_lowercase();
+        let name_lower = name.to_lowercase();
+
+        if let Some(prefix) = pattern_lower.strip_suffix('*') {
+            return name_lower.starts_with(prefix);
+        }
+
+        if let Some(suffix) = pattern_lower.strip_prefix('*') {
+            return name_lower.ends_with(suffix);
+        }
+
+        name_lower == pattern_lower
+    }
+
+    /// 是否忽略无更新且无失败的 Watchtower 扫描通知
+    pub fn should_ignore_no_updates(&self) -> bool {
+        self.ignore_no_updates.unwrap_or(false)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -190,11 +246,22 @@ impl Config {
 
     /// 验证配置的有效性
     fn validate(&self) -> Result<()> {
-        // 检查入口名称唯一性
+        // 检查入口名称与路径唯一性
         let mut inlet_names = std::collections::HashSet::new();
+        let mut inlet_paths = std::collections::HashSet::new();
         for inlet in &self.inlets {
             if !inlet_names.insert(inlet.name.clone()) {
                 anyhow::bail!("Duplicate inlet name: {}", inlet.name);
+            }
+            if !inlet.path.starts_with('/') {
+                anyhow::bail!(
+                    "Inlet '{}' path must start with '/': {}",
+                    inlet.name,
+                    inlet.path
+                );
+            }
+            if !inlet_paths.insert(inlet.path.clone()) {
+                anyhow::bail!("Duplicate inlet path: {}", inlet.path);
             }
         }
 
@@ -275,6 +342,8 @@ mod tests {
                 path: "/webhook".to_string(),
                 repositories: None,
                 workflow_run_actions: None,
+                containers: None,
+                ignore_no_updates: None,
             }],
             outlets: vec![OutletConfig {
                 name: "wecom".to_string(),
@@ -346,6 +415,8 @@ mod tests {
                 "special-repo".to_string(),
             ]),
             workflow_run_actions: None,
+            containers: None,
+            ignore_no_updates: None,
         };
 
         // 精确匹配 owner/repo（忽略大小写）
@@ -371,6 +442,8 @@ mod tests {
             path: "/webhook/github".to_string(),
             repositories: None,
             workflow_run_actions: None,
+            containers: None,
+            ignore_no_updates: None,
         };
         assert!(inlet_none.is_repo_allowed("any/repo", "repo"));
     }
@@ -412,6 +485,8 @@ mod tests {
             path: "/webhook/github".to_string(),
             repositories: None,
             workflow_run_actions: Some(vec!["completed".to_string(), "in_progress".to_string()]),
+            containers: None,
+            ignore_no_updates: None,
         };
 
         assert!(inlet.is_workflow_run_action_allowed("completed"));
@@ -427,8 +502,98 @@ mod tests {
             path: "/webhook/github".to_string(),
             repositories: None,
             workflow_run_actions: None,
+            containers: None,
+            ignore_no_updates: None,
         };
         assert!(inlet_none.is_workflow_run_action_allowed("requested"));
         assert!(inlet_none.is_workflow_run_action_allowed("completed"));
+    }
+
+    #[test]
+    fn test_duplicate_inlet_path_validation() {
+        let config = Config {
+            server: ServerConfig {
+                host: "0.0.0.0".to_string(),
+                port: 8080,
+            },
+            inlets: vec![
+                InletConfig {
+                    name: "gh".to_string(),
+                    inlet_type: InletType::Github,
+                    path: "/webhook/same".to_string(),
+                    repositories: None,
+                    workflow_run_actions: None,
+                    containers: None,
+                    ignore_no_updates: None,
+                },
+                InletConfig {
+                    name: "wt".to_string(),
+                    inlet_type: InletType::Watchtower,
+                    path: "/webhook/same".to_string(),
+                    repositories: None,
+                    workflow_run_actions: None,
+                    containers: None,
+                    ignore_no_updates: None,
+                },
+            ],
+            outlets: vec![],
+            routes: HashMap::new(),
+            retry: default_retry_config(),
+        };
+
+        let err = config.validate().unwrap_err();
+        assert!(err.to_string().contains("Duplicate inlet path"));
+    }
+
+    #[test]
+    fn test_inlet_path_must_start_with_slash() {
+        let config = Config {
+            server: ServerConfig {
+                host: "0.0.0.0".to_string(),
+                port: 8080,
+            },
+            inlets: vec![InletConfig {
+                name: "wt".to_string(),
+                inlet_type: InletType::Watchtower,
+                path: "webhook/watchtower".to_string(),
+                repositories: None,
+                workflow_run_actions: None,
+                containers: None,
+                ignore_no_updates: None,
+            }],
+            outlets: vec![],
+            routes: HashMap::new(),
+            retry: default_retry_config(),
+        };
+
+        let err = config.validate().unwrap_err();
+        assert!(err.to_string().contains("must start with '/'"));
+    }
+
+    #[test]
+    fn test_watchtower_inlet_config_options() {
+        let json_str = r#"{
+            "name": "wt",
+            "type": "watchtower",
+            "path": "/webhook/watchtower",
+            "containers": ["web-*", "/nginx", "*-worker"],
+            "ignore_no_updates": true
+        }"#;
+
+        let inlet: InletConfig = serde_json::from_str(json_str).unwrap();
+        assert!(inlet.should_ignore_no_updates());
+
+        assert!(inlet.is_container_allowed("web-frontend"));
+        assert!(inlet.is_container_allowed("/WEB-API"));
+        assert!(inlet.is_container_allowed("nginx"));
+        assert!(inlet.is_container_allowed("/nginx"));
+        assert!(inlet.is_container_allowed("queue-worker"));
+        assert!(!inlet.is_container_allowed("postgres"));
+    }
+
+    #[test]
+    fn test_example_config_is_valid() {
+        let config = Config::from_file("config.example.json");
+        assert!(config.is_ok(), "config.example.json should be valid: {:?}", config.err());
     }
 }
